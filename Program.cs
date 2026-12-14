@@ -20,17 +20,25 @@ namespace TTPatcher
             var patcher = new DnlibAssemblyPatcher();
             var success = patcher.PatchAssembly(inputPath, outputPath);
 
-            if (success && File.Exists(outputPath))
-            {
-                Console.WriteLine($"Patching completed successfully!");
-                Console.WriteLine($"Patched file: {outputPath}");
-                Environment.Exit(0);
-            }
-            else
+            if (!success || !File.Exists(outputPath))
             {
                 Console.WriteLine("Patching failed!");
                 Environment.Exit(1);
             }
+
+            // Post-write proof. Before this existed, "success" only meant the
+            // writer did not throw: a truncated or unpatched file still exited 0
+            // and got published. Reload what we just wrote and check the actual
+            // invariants the patch is supposed to establish.
+            if (!Verifier.Verify(outputPath))
+            {
+                Console.WriteLine("VERIFY FAILED - patched assembly does not look patched.");
+                Environment.Exit(1);
+            }
+
+            Console.WriteLine("Patching completed successfully!");
+            Console.WriteLine($"Patched file: {outputPath}");
+            Environment.Exit(0);
         }
 
         private static string? GetInputPath(string[] args)
@@ -156,9 +164,7 @@ namespace TTPatcher
         {
             Console.WriteLine("Searching for UserModel type...");
 
-            var userModelType = module.Types.FirstOrDefault(t => t.FullName == "ticktick_WPF.Models.UserModel")
-                // Walk nested types too, in case the namespace changes between releases.
-                ?? FindNested(module.Types, "UserModel");
+            var userModelType = TypeFinder.FindUserModel(module);
 
             if (userModelType == null)
             {
@@ -175,17 +181,6 @@ namespace TTPatcher
             var proEndDatePatch = PatchProEndDateProperty(userModelType);
 
             return proPatch && proEndDatePatch;
-        }
-
-        private static TypeDef? FindNested(IEnumerable<TypeDef> types, string simpleName)
-        {
-            foreach (var t in types)
-            {
-                if (t.Name == simpleName) return t;
-                var hit = FindNested(t.NestedTypes, simpleName);
-                if (hit != null) return hit;
-            }
-            return null;
         }
 
         private bool PatchProProperty(TypeDef userModelType)
@@ -262,6 +257,199 @@ namespace TTPatcher
             }
 
             Console.WriteLine("Property 'proEndDate' has no getter method.");
+            return false;
+        }
+    }
+
+    internal static class TypeFinder
+    {
+        public static TypeDef? FindUserModel(ModuleDef module)
+        {
+            return module.Types.FirstOrDefault(t => t.FullName == "ticktick_WPF.Models.UserModel")
+                // Walk nested types too, in case the namespace changes between releases.
+                ?? FindNested(module.Types, "UserModel");
+        }
+
+        public static TypeDef? FindNested(IEnumerable<TypeDef> types, string simpleName)
+        {
+            foreach (var t in types)
+            {
+                if (t.Name == simpleName) return t;
+                var hit = FindNested(t.NestedTypes, simpleName);
+                if (hit != null) return hit;
+            }
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// Reloads the file that was just written and asserts the patch is really in
+    /// it. Runs in CI on every build, so a silent regression (TickTick renaming
+    /// the type, a writer fallback dropping the edited body) fails the job
+    /// instead of publishing a binary that is not actually patched.
+    /// </summary>
+    internal static class Verifier
+    {
+        private const long MinBytes = 25L * 1024 * 1024;
+
+        public static bool Verify(string path)
+        {
+            Console.WriteLine("Verifying patched assembly...");
+            var ok = true;
+
+            try
+            {
+                var size = new FileInfo(path).Length;
+                Console.WriteLine($"  file size: {size} bytes");
+                if (size < MinBytes)
+                {
+                    Console.WriteLine($"  [FAIL] file smaller than {MinBytes} bytes");
+                    ok = false;
+                }
+
+                if (!HasBsjbSignature(path))
+                {
+                    Console.WriteLine("  [FAIL] no BSJB metadata signature - not a managed assembly");
+                    return false;
+                }
+                Console.WriteLine("  [ok] BSJB metadata signature present");
+
+                using var module = ModuleDefMD.Load(path);
+                var userModel = TypeFinder.FindUserModel(module);
+                if (userModel == null)
+                {
+                    Console.WriteLine("  [FAIL] UserModel type missing after write");
+                    return false;
+                }
+                Console.WriteLine($"  [ok] UserModel present: {userModel.FullName}");
+
+                ok &= CheckProGetter(userModel);
+                ok &= CheckProEndDateGetter(userModel);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"  [FAIL] verification threw: {ex.Message}");
+                return false;
+            }
+
+            return ok;
+        }
+
+        private static bool CheckProGetter(TypeDef userModel)
+        {
+            var prop = userModel.Properties.FirstOrDefault(p => p.Name == "pro");
+            if (prop == null)
+            {
+                Console.WriteLine("  [FAIL] 'pro' property missing");
+                return false;
+            }
+
+            if (prop.SetMethod != null)
+            {
+                Console.WriteLine("  [FAIL] 'pro' setter still present");
+                return false;
+            }
+
+            var getter = prop.GetMethod;
+            if (getter?.Body == null)
+            {
+                Console.WriteLine("  [FAIL] 'pro' getter has no body");
+                return false;
+            }
+
+            var ins = getter.Body.Instructions;
+            if (ins.Count != 2)
+            {
+                Console.WriteLine($"  [FAIL] 'pro' getter has {ins.Count} instructions, expected 2 (ldc.i4.1, ret)");
+                return false;
+            }
+
+            var first = ins[0];
+            var loadsTrue = first.OpCode.Code == Code.Ldc_I4_1
+                            || (first.OpCode.Code == Code.Ldc_I4 && first.Operand is int i && i == 1);
+            if (!loadsTrue)
+            {
+                Console.WriteLine($"  [FAIL] 'pro' getter does not load constant 1 (got {first.OpCode})");
+                return false;
+            }
+
+            if (ins[1].OpCode.Code != Code.Ret)
+            {
+                Console.WriteLine($"  [FAIL] 'pro' getter does not end with ret (got {ins[1].OpCode})");
+                return false;
+            }
+
+            Console.WriteLine("  [ok] 'pro' -> constant true");
+            return true;
+        }
+
+        private static bool CheckProEndDateGetter(TypeDef userModel)
+        {
+            var prop = userModel.Properties.FirstOrDefault(p => p.Name == "proEndDate");
+            if (prop == null)
+            {
+                Console.WriteLine("  [FAIL] 'proEndDate' property missing");
+                return false;
+            }
+
+            if (prop.SetMethod != null)
+            {
+                Console.WriteLine("  [FAIL] 'proEndDate' setter still present");
+                return false;
+            }
+
+            var getter = prop.GetMethod;
+            if (getter?.Body == null)
+            {
+                Console.WriteLine("  [FAIL] 'proEndDate' getter has no body");
+                return false;
+            }
+
+            var ins = getter.Body.Instructions;
+            var hasMaxValue = ins.Any(x => x.OpCode.Code == Code.Ldsfld
+                                           && x.Operand is IField f
+                                           && f.Name == "MaxValue");
+            var hasNullableCtor = ins.Any(x => x.OpCode.Code == Code.Newobj
+                                               && x.Operand is IMethod m
+                                               && (m.DeclaringType?.FullName.Contains("Nullable`1") ?? false));
+            var endsWithRet = ins.Count > 0 && ins[ins.Count - 1].OpCode.Code == Code.Ret;
+
+            if (!hasMaxValue || !hasNullableCtor || !endsWithRet)
+            {
+                Console.WriteLine($"  [FAIL] 'proEndDate' IL unexpected (MaxValue={hasMaxValue}, Nullable ctor={hasNullableCtor}, ret={endsWithRet})");
+                return false;
+            }
+
+            Console.WriteLine("  [ok] 'proEndDate' -> DateTime.MaxValue");
+            return true;
+        }
+
+        private static bool HasBsjbSignature(string path)
+        {
+            var needle = Encoding.ASCII.GetBytes("BSJB");
+            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            var buffer = new byte[1024 * 1024];
+            var kept = 0;
+            int read;
+
+            while ((read = fs.Read(buffer, kept, buffer.Length - kept)) > 0)
+            {
+                var available = kept + read;
+                for (var i = 0; i <= available - needle.Length; i++)
+                {
+                    var hit = true;
+                    for (var j = 0; j < needle.Length; j++)
+                    {
+                        if (buffer[i + j] != needle[j]) { hit = false; break; }
+                    }
+                    if (hit) return true;
+                }
+
+                // Keep the tail so a signature split across two reads is still found.
+                kept = Math.Min(needle.Length - 1, available);
+                Array.Copy(buffer, available - kept, buffer, 0, kept);
+            }
+
             return false;
         }
     }

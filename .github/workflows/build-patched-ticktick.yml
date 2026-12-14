@@ -1,74 +1,96 @@
-name: Build and Release Patched TickTick
+name: Patch TickTick Daily
 
 on:
-  workflow_dispatch:
-    inputs:
-      app_url:
-        description: "Direct URL to your installed TickTick.exe file"
-        required: true
-        type: string
+  schedule:
+    - cron: "41 5 * * *"   # daily ~05:41 UTC (off the top-of-hour congestion)
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  build:
-    name: Build Patched TickTick
+  patch:
+    name: Download, patch & publish TickTick.exe
     runs-on: windows-latest
-    permissions:
-      contents: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # Official TickTick download endpoint — same URL the "Windows / Download"
+      # button on https://ticktick.com/download hits (verified from the site's
+      # own JS: window.location.href = "/static/getApp/download?type=win64").
+      # type=win -> 32-bit, type=win64 -> 64-bit (what we want).
+      TT_URL: "https://ticktick.com/static/getApp/download?type=win64"
 
     steps:
       - name: Checkout Repository
-        uses: actions/checkout@v7
+        uses: actions/checkout@v4
 
       - name: Setup .NET
-        uses: actions/setup-dotnet@v6
+        uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: '8.0.x'
+          dotnet-version: "8.0.x"
 
-      - name: Download TickTick Setup
+      - name: Download original TickTick.exe
         shell: pwsh
         run: |
-          Write-Host "Downloading target file from ${{ inputs.app_url }}..."
-          # Use curl with follow-redirects (-L) and silent fail-fast (-f)
-          curl.exe -fL -o "TickTick.exe" "${{ inputs.app_url }}"
+          Write-Host "Downloading official TickTick.exe from $env:TT_URL ..."
+          curl.exe -fL --retry 3 --retry-delay 5 -o "TickTick.exe" "$env:TT_URL"
+          if ($LASTEXITCODE -ne 0) { Write-Error "curl failed to download TickTick.exe"; exit 1 }
 
           $file = Get-Item "TickTick.exe"
-          Write-Host "Downloaded file size: $([math]::Round($file.Length / 1MB, 2)) MB ($($file.Length) bytes)"
-
-          # Check if the file is suspiciously small (real TickTick.exe is usually > 15MB)
+          Write-Host "Downloaded: $([math]::Round($file.Length / 1MB, 2)) MB ($($file.Length) bytes)"
           if ($file.Length -lt 5MB) {
-            Write-Host "--- File Content Preview (You downloaded a webpage!) ---"
-            Get-Content -Path "TickTick.exe" -TotalCount 15 -ErrorAction SilentlyContinue
-            Write-Host "---------------------------------------------------------"
-            Write-Error "ERROR: The file is only $([math]::Round($file.Length / 1MB, 2)) MB. You passed a webpage link instead of the direct file link. Right-click the Download button on Filebin and choose 'Copy Link Address'!"
+            Write-Error "File is only $($file.Length) bytes - endpoint returned HTML/an error page, not the exe."
+            Get-Content "TickTick.exe" -TotalCount 10 -ErrorAction SilentlyContinue
             exit 1
           }
+
+          # Verify it's a real Windows PE executable (MZ header)
+          $magic = [System.IO.File]::ReadAllBytes("TickTick.exe")[0..1]
+          if ($magic[0] -ne 0x4D -or $magic[1] -ne 0x5A) {
+            Write-Error "File does not start with MZ magic bytes - not an exe!"
+            exit 1
+          }
+          Write-Host "MZ magic verified - file is a valid Windows executable."
 
       - name: Run Patcher
         shell: pwsh
         run: |
-          dotnet run -- "TickTick.exe"
+          dotnet run -c Release -- "TickTick.exe"
           if (-not (Test-Path "TickTick_Patched.exe")) {
-            Write-Error "Patcher ran but 'TickTick_Patched.exe' was not created. Check the log output above for dnlib/assembly errors."
+            Write-Error "Patcher ran but 'TickTick_Patched.exe' was not created - patch failed (UserModel/pro not found?)."
             exit 1
           }
+          $orig = (Get-Item "TickTick.exe").Length
+          $patched = (Get-Item "TickTick_Patched.exe").Length
+          if ($patched -lt 5MB) { Write-Error "Patched file suspiciously small ($patched bytes)"; exit 1 }
+          Write-Host "Original: $orig bytes | Patched: $patched bytes"
 
-      - name: Prepare Release Package
-        shell: pwsh
-        run: |
-          Compress-Archive -Path "TickTick_Patched.exe" -DestinationPath "TickTick_Patched.zip"
-
-      - name: Create Release
-        uses: softprops/action-gh-release@v3
+      - name: Upload Patched Artifact
+        uses: actions/upload-artifact@v4
         with:
-          name: Patched TickTick (${{ github.run_number }})
-          files: TickTick_Patched.zip
-          draft: true
+          name: TickTick-patched
+          path: TickTick_Patched.exe
+          if-no-files-found: error
 
-      - name: Output Release URL
+      - name: Publish Rolling Release (latest)
         shell: pwsh
         run: |
-          Write-Host "::notice::Release available at: https://github.com/${{ github.repository }}/releases"
+          # Rolling release: nuke any previous 'latest' release+tag, then create fresh
+          gh release view latest *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "Removing previous 'latest' release and tag..."
+            gh release delete latest --cleanup-tag --yes
+          }
+          Copy-Item "TickTick_Patched.exe" "TickTick.exe" -Force
+          $date = Get-Date -Format "yyyy-MM-dd HH:mm 'UTC'"
+          $sha = "${{ github.sha }}"
+          gh release create latest "TickTick.exe" `
+            --title "Patched TickTick ($(Get-Date -Format 'yyyy-MM-dd'))" `
+            --notes "Auto-built daily from the official TickTick.exe (`$env:TT_URL`).`n`n- Built: $date`n- Commit: $sha`n- Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}`n`nPatch: UserModel.pro -> always true, UserModel.proEndDate -> DateTime.MaxValue (premium never expires)." `
+            --latest
+          if ($LASTEXITCODE -ne 0) { Write-Error "gh release create failed"; exit 1 }
+          Write-Host "::notice::Patched TickTick.exe published at ${{ github.server_url }}/${{ github.repository }}/releases/tag/latest"

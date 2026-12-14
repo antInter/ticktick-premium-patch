@@ -1,16 +1,24 @@
-name: Patch TickTick Daily
+name: Patch TickTick (new version only)
 
 on:
-  # Allows a manual trigger and a no-extra-permission way to exercise the
-  # pipeline: touching this file is enough. Scoped to this path so ordinary
-  # code/docs commits don't churn a release.
+  # Touching this file is enough to exercise the pipeline without extra
+  # permissions. Scoped to this path so ordinary commits don't churn a release.
   push:
     branches: [main]
     paths:
       - '.github/workflows/build-patched-ticktick.yml'
   schedule:
     - cron: "41 5 * * *"   # daily ~05:41 UTC (off the top-of-hour congestion)
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      force:
+        description: 'Publish even if this version already exists (test run)'
+        type: boolean
+        default: false
+      tag_suffix:
+        description: 'Suffix for a throwaway test tag, e.g. test -> 8.2.7.1-test'
+        type: string
+        default: ''
 
 permissions:
   contents: write
@@ -19,26 +27,23 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # This endpoint serves the Inno Setup installer, NOT the app exe. It returns a
+  # 24,398,688-byte Inno Setup package whose stub is native code with no CLR
+  # header, so patching it directly dies in dnlib with ".NET data directory RVA
+  # is 0". We install it silently first, then patch the installed TickTick.exe.
+  TT_URL: "https://ticktick.com/static/getApp/download?type=win64"
+  TT_CHANGELOG: "https://ticktick.com/public/changelog/en.html"
+  TT_INSTALL_DIR: 'C:\TTApp'
+
 jobs:
   patch:
-    name: Download, patch & publish TickTick.exe
+    name: Patch new TickTick build & publish
     runs-on: windows-latest
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      # Official TickTick download endpoint — same URL the "Windows / Download"
-      # button on https://ticktick.com/download hits (verified from the site's
-      # own JS: window.location.href = "/static/getApp/download?type=win64").
-      # type=win -> 32-bit, type=win64 -> 64-bit (what we want).
-      #
-      # IMPORTANT: this endpoint serves the *Inno Setup installer*, NOT the app
-      # exe. As of 2026-12-14 it returns a 24,398,688-byte Inno Setup 6.7.0
-      # package, while the installed app exe is 37,224,968 bytes. Patching the
-      # installer directly fails inside dnlib with
-      # ".NET data directory RVA is 0" because the setup stub is native code
-      # with no CLR header. We therefore install it silently first and patch
-      # the installed TickTick.exe.
-      TT_URL: "https://ticktick.com/static/getApp/download?type=win64"
-      TT_INSTALL_DIR: 'C:\TTApp'
+      TT_FORCE: ${{ inputs.force }}
+      TT_SUFFIX: ${{ inputs.tag_suffix }}
 
     steps:
       - name: Checkout Repository
@@ -72,75 +77,233 @@ jobs:
           }
           Write-Host "MZ magic verified - file is a valid Windows executable."
 
+      # CHEAP GATE - decides whether we spend ~3 minutes installing.
+      # Verified against the real installer: ProductVersion carries "8.2.7.1",
+      # so this gate is trustworthy. It is still only trusted when the parse is
+      # a 4-part version with major >= 8; Inno's 1.0.0 default would otherwise
+      # publish a bogus tag and make every future run skip forever.
+      - name: Read installer version (cheap gate)
+        id: pre
+        shell: pwsh
+        run: |
+          function Get-TtVersion([string]$p) {
+            $vi = (Get-Item $p).VersionInfo
+            $best = $null
+            foreach ($raw in @($vi.ProductVersion, $vi.FileVersion)) {
+              if (-not $raw) { continue }
+              $m = [regex]::Match($raw, '\d+(?:\.\d+){1,3}')
+              if (-not $m.Success) { continue }
+              $parts = $m.Value.Split('.')
+              if (-not $best -or $parts.Count -gt $best.Count) { $best = $parts }
+            }
+            if (-not $best) { return $null }
+            while ($best.Count -lt 4) { $best += '0' }
+            return ($best -join '.')
+          }
+
+          $vi = (Get-Item "TickTickSetup.exe").VersionInfo
+          Write-Host "Installer ProductVersion='$($vi.ProductVersion.Trim())' FileVersion='$($vi.FileVersion.Trim())'"
+          $ver = Get-TtVersion "TickTickSetup.exe"
+          Write-Host "Parsed version: '$ver'   force='$env:TT_FORCE'   suffix='$env:TT_SUFFIX'"
+
+          # Default proceed=true. Every later step is gated on this explicit flag
+          # (NOT on `skip`), because a skipped step produces empty outputs and an
+          # empty string never equals 'true'.
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          "proceed=true" >> $env:GITHUB_OUTPUT
+
+          $plausible = $ver -and $ver -match '^\d+\.\d+\.\d+\.\d+$' -and [int]($ver.Split('.')[0]) -ge 8
+          if (-not $plausible) {
+            Write-Host "::warning::Installer version not plausible as an app version - deferring to the installed exe."
+            exit 0
+          }
+          if ($env:TT_FORCE -eq 'true' -or $env:TT_SUFFIX) {
+            Write-Host "Duplicate check bypassed for a test run."
+            exit 0
+          }
+
+          gh api "repos/${{ github.repository }}/releases/tags/$ver" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "::notice::TickTick $ver is already released - skipping install, patch and publish."
+            "proceed=false" >> $env:GITHUB_OUTPUT
+          }
+
+      # Fetch and parse the changelog BEFORE the expensive steps so a format
+      # change fails in seconds rather than after install + patch.
+      - name: Build release notes from TickTick changelog
+        if: steps.pre.outputs.proceed == 'true'
+        shell: pwsh
+        run: |
+          curl.exe -fsSL -A "Mozilla/5.0" -o changelog.html "$env:TT_CHANGELOG"
+          if ($LASTEXITCODE -ne 0) { Write-Error "could not fetch $env:TT_CHANGELOG"; exit 1 }
+
+          $html = Get-Content changelog.html -Raw
+          $anchor = $html.IndexOf('var logArr = ')
+          if ($anchor -lt 0) { Write-Error "changelog format changed: 'var logArr = ' not found"; exit 1 }
+          $start = $html.IndexOf('[', $anchor)
+          if ($start -lt 0) { Write-Error "changelog format changed: no array"; exit 1 }
+
+          # Bracket-match the JS array literal, ignoring brackets inside strings.
+          $depth = 0; $inStr = $false; $esc = $false; $end = -1
+          for ($i = $start; $i -lt $html.Length; $i++) {
+            $ch = $html[$i]
+            if ($inStr) {
+              if ($esc) { $esc = $false }
+              elseif ($ch -eq '\') { $esc = $true }
+              elseif ($ch -eq '"') { $inStr = $false }
+            }
+            elseif ($ch -eq '"') { $inStr = $true }
+            elseif ($ch -eq '[') { $depth++ }
+            elseif ($ch -eq ']') { $depth--; if ($depth -eq 0) { $end = $i; break } }
+          }
+          if ($end -lt 0) { Write-Error "changelog format changed: unbalanced array"; exit 1 }
+
+          $log = @($html.Substring($start, $end - $start + 1) | ConvertFrom-Json)
+          if ($log.Count -eq 0) { Write-Error "changelog parsed to zero entries"; exit 1 }
+          Write-Host "Parsed $($log.Count) entries; newest entry dated $($log[0].date)."
+
+          $rels = @(gh api "repos/${{ github.repository }}/releases?per_page=30" | ConvertFrom-Json)
+          $prev = $rels |
+                  Where-Object { $_.tag_name -match '^\d+(\.\d+){1,3}$' } |
+                  Sort-Object { [datetime]$_.published_at } -Descending |
+                  Select-Object -First 1
+
+          $fresh = @()
+          if ($prev) {
+            $cut = ([datetime]::Parse($prev.published_at, [Globalization.CultureInfo]::InvariantCulture)).Date
+            Write-Host "Previous versioned release: $($prev.tag_name) at $($prev.published_at)"
+            $fresh = @($log | Where-Object {
+              ([datetime]::Parse($_.date, [Globalization.CultureInfo]::InvariantCulture)).Date -gt $cut
+            })
+          } else {
+            $fresh = @($log[0])
+            Write-Host "No previous versioned release - using the newest changelog entry."
+          }
+
+          # This is the WEB changelog; desktop builds frequently ship with no
+          # entry at all. Emit the block ONLY when it genuinely describes
+          # something newer than the last release - never fall back to unrelated
+          # older entries, which would claim changes the build didn't ship.
+          if ($fresh.Count -eq 0) {
+            Write-Host "::notice::No changelog entry newer than the previous release - notes carry no changelog block."
+          }
+
+          $blocks = @()
+          foreach ($e in $fresh) {
+            foreach ($it in $e.list) {
+              $t = $it.detail -replace '<br\s*/?>', "`n"
+              $t = $t -replace '<[^>]+>', ''
+              $t = [Net.WebUtility]::HtmlDecode($t)
+              $t = ($t -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ }) -join "`n"
+              if ($t) { $blocks += $t }
+            }
+          }
+
+          $lines = @("ticktick __VER__ patched", "")
+          if ($blocks.Count -gt 0) {
+            $lines += "per new changelog:"
+            $lines += ($blocks -join "`n`n")
+            $lines += ""
+          }
+          $lines += "^^^"
+          $lines += "again might not be available due to the feature being server-sided"
+
+          ($lines -join "`n") | Set-Content notes.tpl -Encoding utf8NoBOM
+          Write-Host "Notes template built with $($blocks.Count) changelog block(s)."
+
       - name: Install TickTick silently
+        if: steps.pre.outputs.proceed == 'true'
         shell: pwsh
         run: |
           $installer = Join-Path $PWD "TickTickSetup.exe"
           Write-Host "Installing to $env:TT_INSTALL_DIR ..."
-
-          $args = @(
-            '/VERYSILENT',
-            '/SUPPRESSMSGBOXES',
-            '/NORESTART',
-            '/SP-',
-            "/DIR=$env:TT_INSTALL_DIR",
-            '/LOG=C:\TTInstall.log'
-          )
-          $proc = Start-Process -FilePath $installer -ArgumentList $args -Wait -PassThru
-          Write-Host "Installer exit code: $($proc.ExitCode)"
-          if ($proc.ExitCode -ne 0) {
+          $a = @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',
+                 "/DIR=$env:TT_INSTALL_DIR",'/LOG=C:\TTInstall.log')
+          $p = Start-Process -FilePath $installer -ArgumentList $a -Wait -PassThru
+          Write-Host "Installer exit code: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) {
             Write-Host "--- installer log (tail) ---"
             Get-Content 'C:\TTInstall.log' -Tail 40 -ErrorAction SilentlyContinue
-            Write-Error "TickTick installer failed with exit code $($proc.ExitCode)"
+            Write-Error "TickTick installer failed with exit code $($p.ExitCode)"
             exit 1
           }
 
-          # The installer may ignore /DIR for a per-user install, so probe every
-          # plausible location rather than trusting one path.
-          $candidates = @(
+          # /DIR is not honoured by every per-user install, so probe the known
+          # locations rather than trusting a single path.
+          $cands = @(
             (Join-Path $env:TT_INSTALL_DIR "TickTick.exe"),
             "C:\Program Files (x86)\TickTick\TickTick.exe",
             "C:\Program Files\TickTick\TickTick.exe",
             "$env:LOCALAPPDATA\Programs\TickTick\TickTick.exe",
-            "$env:LOCALAPPDATA\TickTick\TickTick.exe"
-          )
+            "$env:LOCALAPPDATA\TickTick\TickTick.exe")
+          $exe = $null
+          foreach ($c in $cands) { if (Test-Path $c) { $exe = $c; break } }
+          if (-not $exe) {
+            Write-Host "Not in known locations - searching the filesystem..."
+            $f = Get-ChildItem 'C:\' -Filter 'TickTick.exe' -Recurse -ErrorAction SilentlyContinue |
+                 Where-Object { $_.Length -gt 25MB } | Select-Object -First 1
+            if ($f) { $exe = $f.FullName }
+          }
+          if (-not $exe) { Write-Error "TickTick.exe not found after install."; exit 1 }
 
-          $appExe = $null
-          foreach ($c in $candidates) {
-            if (Test-Path $c) { $appExe = $c; break }
-          }
-          if (-not $appExe) {
-            Write-Host "Not in the known locations - searching the filesystem..."
-            $found = Get-ChildItem -Path 'C:\' -Filter 'TickTick.exe' -Recurse -ErrorAction SilentlyContinue |
-                     Where-Object { $_.Length -gt 25MB } |
-                     Select-Object -First 1
-            if ($found) { $appExe = $found.FullName }
-          }
-          if (-not $appExe) {
-            Write-Error "TickTick.exe not found after install."
-            exit 1
-          }
+          $size = (Get-Item $exe).Length
+          Write-Host "Found app exe: $exe ($size bytes)"
+          if ($size -lt 25MB) { Write-Error "Installed TickTick.exe is only $size bytes - looks like a stub."; exit 1 }
 
-          $size = (Get-Item $appExe).Length
-          Write-Host "Found app exe: $appExe ($size bytes)"
-          if ($size -lt 25MB) {
-            Write-Error "Installed TickTick.exe is only $size bytes - looks like a stub, not the app."
-            exit 1
-          }
-
-          # Confirm it is a managed assembly (BSJB = metadata signature) so we
-          # fail here with a clear message instead of inside dnlib later.
-          $bytes = [System.IO.File]::ReadAllBytes($appExe)
-          $text = [System.Text.Encoding]::ASCII.GetString($bytes)
+          # BSJB = .NET metadata signature. Fail here with a clear message rather
+          # than inside dnlib later.
+          $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe))
           if (-not $text.Contains('BSJB')) {
             Write-Error "Installed TickTick.exe has no BSJB metadata signature - not a .NET assembly."
             exit 1
           }
           Write-Host "BSJB metadata signature found - file is a managed assembly."
+          "TT_EXE=$exe" | Out-File $env:GITHUB_ENV -Append -Encoding utf8
 
-          "TT_EXE=$appExe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+      # AUTHORITATIVE GATE - the installed app exe is the source of truth.
+      - name: Confirm version from installed exe
+        id: post
+        if: steps.pre.outputs.proceed == 'true'
+        shell: pwsh
+        run: |
+          function Get-TtVersion([string]$p) {
+            $vi = (Get-Item $p).VersionInfo
+            $best = $null
+            foreach ($raw in @($vi.ProductVersion, $vi.FileVersion)) {
+              if (-not $raw) { continue }
+              $m = [regex]::Match($raw, '\d+(?:\.\d+){1,3}')
+              if (-not $m.Success) { continue }
+              $parts = $m.Value.Split('.')
+              if (-not $best -or $parts.Count -gt $best.Count) { $best = $parts }
+            }
+            if (-not $best) { return $null }
+            while ($best.Count -lt 4) { $best += '0' }
+            return ($best -join '.')
+          }
+
+          $vi = (Get-Item $env:TT_EXE).VersionInfo
+          Write-Host "App ProductVersion='$($vi.ProductVersion.Trim())' FileVersion='$($vi.FileVersion.Trim())'"
+          $ver = Get-TtVersion $env:TT_EXE
+          if (-not $ver) { $ver = "${{ steps.pre.outputs.version }}" }
+          if (-not $ver) { Write-Error "cannot determine version - refusing to publish an unnamed release"; exit 1 }
+
+          $tag = $ver
+          if ($env:TT_SUFFIX) { $tag = "$ver-$($env:TT_SUFFIX)" }
+          Write-Host "Version: $ver   Tag: $tag   (cheap gate guessed: ${{ steps.pre.outputs.version }})"
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "proceed=true" >> $env:GITHUB_OUTPUT
+
+          if ($env:TT_FORCE -eq 'true') { Write-Host "force=true - duplicate check bypassed."; exit 0 }
+
+          gh api "repos/${{ github.repository }}/releases/tags/$tag" *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Write-Host "::notice::TickTick $tag already released - skipping patch and publish."
+            "proceed=false" >> $env:GITHUB_OUTPUT
+          }
 
       - name: Run Patcher
+        if: steps.post.outputs.proceed == 'true'
         shell: pwsh
         run: |
           dotnet run -c Release -- "$env:TT_EXE"
@@ -160,32 +323,52 @@ jobs:
           if ($new -lt 25MB) { Write-Error "Patched file suspiciously small ($new bytes)"; exit 1 }
           Write-Host "Original: $orig bytes | Patched: $new bytes"
 
-          # Bring it into the workspace root for the release step.
-          Copy-Item $patched "TickTick_Patched.exe" -Force
+          Copy-Item $patched "TickTick.exe" -Force
           Write-Host "Copied patched exe to workspace root."
 
-      - name: Upload Patched Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: TickTick-patched
-          path: TickTick_Patched.exe
-          if-no-files-found: error
-
-      - name: Publish Rolling Release (latest)
+      - name: Stamp release notes
+        if: steps.post.outputs.proceed == 'true'
         shell: pwsh
         run: |
-          # Rolling release: nuke any previous 'latest' release+tag, then create fresh
-          gh release view latest *> $null
-          if ($LASTEXITCODE -eq 0) {
-            Write-Host "Removing previous 'latest' release and tag..."
-            gh release delete latest --cleanup-tag --yes
+          $tpl = Get-Content notes.tpl -Raw
+          $tpl -replace '__VER__', "${{ steps.post.outputs.version }}" |
+            Set-Content notes.md -Encoding utf8NoBOM
+          Write-Host "----- notes.md -----"
+          Get-Content notes.md
+
+      - name: Upload Patched Artifact
+        if: steps.post.outputs.proceed == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: TickTick-patched-${{ steps.post.outputs.tag }}
+          path: TickTick.exe
+          if-no-files-found: error
+
+      - name: Publish release
+        if: steps.post.outputs.proceed == 'true'
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.post.outputs.tag }}"
+          if ($env:TT_SUFFIX) {
+            # Throwaway test release: a prerelease never claims /releases/latest.
+            gh release create $tag TickTick.exe --title $tag --notes-file notes.md --prerelease
+          } else {
+            gh release create $tag TickTick.exe --title $tag --notes-file notes.md --latest --prerelease=false
           }
-          Copy-Item "TickTick_Patched.exe" "TickTick.exe" -Force
-          $date = Get-Date -Format "yyyy-MM-dd HH:mm 'UTC'"
-          $sha = "${{ github.sha }}"
-          gh release create latest "TickTick.exe" `
-            --title "Patched TickTick ($(Get-Date -Format 'yyyy-MM-dd'))" `
-            --notes "Auto-built daily from the official TickTick installer (`$env:TT_URL`), installed silently then patched.`n`n- Built: $date`n- Commit: $sha`n- Run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}`n`nPatch: UserModel.pro -> always true, UserModel.proEndDate -> DateTime.MaxValue (premium never expires)." `
-            --latest
-          if ($LASTEXITCODE -ne 0) { Write-Error "gh release create failed"; exit 1 }
-          Write-Host "::notice::Patched TickTick.exe published at ${{ github.server_url }}/${{ github.repository }}/releases/tag/latest"
+          if ($LASTEXITCODE -ne 0) { Write-Error "gh release create failed for $tag"; exit 1 }
+
+          # GitHub has been seen to flag these releases prerelease unprompted, so
+          # assert rather than trust the create call.
+          $st = gh api "repos/${{ github.repository }}/releases/tags/$tag" | ConvertFrom-Json
+          if (-not $env:TT_SUFFIX -and $st.prerelease) {
+            Write-Host "::warning::release came back marked prerelease - clearing."
+            gh release edit $tag --prerelease=false --latest
+          }
+          Write-Host "::notice::Published $tag - ${{ github.server_url }}/${{ github.repository }}/releases/tag/$tag"
+
+      - name: Summary
+        if: always()
+        shell: pwsh
+        run: |
+          Write-Host "cheap gate : version=${{ steps.pre.outputs.version }} proceed=${{ steps.pre.outputs.proceed }}"
+          Write-Host "exe gate   : version=${{ steps.post.outputs.version }} tag=${{ steps.post.outputs.tag }} proceed=${{ steps.post.outputs.proceed }}"

@@ -54,6 +54,16 @@ jobs:
         with:
           dotnet-version: "8.0.x"
 
+      # Compile the patcher before anything else. The patcher only ran on a
+      # version bump, so a syntax break in Program.cs stayed invisible until the
+      # next real TickTick release, possibly weeks later. This fails in seconds.
+      - name: Compile check (patcher)
+        shell: pwsh
+        run: |
+          dotnet build -c Release --nologo
+          if ($LASTEXITCODE -ne 0) { Write-Error "Patcher does not compile"; exit 1 }
+          Write-Host "Patcher compiles."
+
       - name: Download TickTick installer
         shell: pwsh
         run: |
@@ -306,6 +316,9 @@ jobs:
         if: steps.post.outputs.proceed == 'true'
         shell: pwsh
         run: |
+          # The patcher now verifies its own output: it reloads the file it wrote
+          # and asserts UserModel.pro returns true and proEndDate returns
+          # DateTime.MaxValue. A non-zero exit means the patch is genuinely bad.
           dotnet run -c Release -- "$env:TT_EXE"
           if ($LASTEXITCODE -ne 0) { Write-Error "Patcher exited with code $LASTEXITCODE"; exit 1 }
 
@@ -324,7 +337,8 @@ jobs:
           Write-Host "Original: $orig bytes | Patched: $new bytes"
 
           Copy-Item $patched "TickTick.exe" -Force
-          Write-Host "Copied patched exe to workspace root."
+          $hash = (Get-FileHash "TickTick.exe" -Algorithm SHA256).Hash.ToLower()
+          Write-Host "Copied patched exe to workspace root. sha256=$hash"
 
       - name: Stamp release notes
         if: steps.post.outputs.proceed == 'true'

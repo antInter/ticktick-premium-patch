@@ -42,7 +42,10 @@ jobs:
     runs-on: windows-latest
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      TT_FORCE: ${{ inputs.force }}
+      # A push to this workflow file means someone wants the pipeline exercised,
+      # so it rebuilds end to end. The daily cron stays gated on a genuinely new
+      # version, which is what keeps it from republishing the same build daily.
+      TT_FORCE: ${{ inputs.force || github.event_name == 'push' }}
       TT_SUFFIX: ${{ inputs.tag_suffix }}
 
     steps:
@@ -316,9 +319,10 @@ jobs:
         if: steps.post.outputs.proceed == 'true'
         shell: pwsh
         run: |
-          # The patcher now verifies its own output: it reloads the file it wrote
-          # and asserts UserModel.pro returns true and proEndDate returns
-          # DateTime.MaxValue. A non-zero exit means the patch is genuinely bad.
+          # The patcher verifies its own output: it reloads the file it wrote and
+          # asserts UserModel.pro returns true and proEndDate returns
+          # DateTime.MaxValue. A non-zero exit means the patch is genuinely bad,
+          # so this step fails instead of publishing an unpatched binary.
           dotnet run -c Release -- "$env:TT_EXE"
           if ($LASTEXITCODE -ne 0) { Write-Error "Patcher exited with code $LASTEXITCODE"; exit 1 }
 
@@ -363,6 +367,18 @@ jobs:
         shell: pwsh
         run: |
           $tag = "${{ steps.post.outputs.tag }}"
+
+          # A forced run republishes a version whose tag may already exist, and
+          # `gh release create` fails on a duplicate tag. Clear it first so
+          # force=true really means "publish even if this version exists".
+          if ($env:TT_FORCE -eq 'true') {
+            gh release view $tag *> $null
+            if ($LASTEXITCODE -eq 0) {
+              Write-Host "Force run - removing existing $tag release and tag first."
+              gh release delete $tag --cleanup-tag --yes
+            }
+          }
+
           if ($env:TT_SUFFIX) {
             # Throwaway test release: a prerelease never claims /releases/latest.
             gh release create $tag TickTick.exe --title $tag --notes-file notes.md --prerelease

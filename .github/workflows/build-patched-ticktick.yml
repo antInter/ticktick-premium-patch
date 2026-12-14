@@ -1,6 +1,13 @@
 name: Patch TickTick Daily
 
 on:
+  # Allows a manual trigger and a no-extra-permission way to exercise the
+  # pipeline: touching this file is enough. Scoped to this path so ordinary
+  # code/docs commits don't churn a release.
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-patched-ticktick.yml'
   schedule:
     - cron: "41 5 * * *"   # daily ~05:41 UTC (off the top-of-hour congestion)
   workflow_dispatch: {}

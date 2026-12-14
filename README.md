@@ -1,7 +1,7 @@
 # Unlimited TickTick with fixed workflow.yml
 
 # Installation
-i've recently modified the workflow file to automatically scan the site's exe once per day and patch if a new update is detected, so the easiest approach is just to download the latest patched builds available on the Releases page > right click on the ticktick desktop icon > open file location > overwrite the existing exe with the patched one in dir
+now automatically distills the site's changelogs once per day and patch if a new update is parsed > easiest approach is just to download the latest patched builds available on the Releases page > right click on the ticktick desktop icon > open file location > overwrite the existing exe with the patched one in dir
 
 pr for the original repo may come soon
 

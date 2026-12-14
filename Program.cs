@@ -1,4 +1,5 @@
 using dnlib.DotNet;
+using dnlib.DotNet.Emit;
 using dnlib.DotNet.Writer;
 using System.Text;
 
@@ -114,7 +115,9 @@ namespace TTPatcher
             {
                 Logger = dummyLogger
             };
-            opts.WriterOptions = ModuleWriterOptionsFlags.NoWindowsRuntimeNames;
+            // dnlib 4.x: WriterOptions/ModuleWriterOptionsFlags are gone; the
+            // equivalent knobs live on MetadataOptions.
+            opts.MetadataOptions.Flags |= MetadataFlags.PreserveAll;
 
             try
             {
@@ -126,25 +129,27 @@ namespace TTPatcher
                 Console.WriteLine($"Default writer failed ({ex.Message}); retrying with MEM window writer...");
                 try
                 {
-                    module.Write(outputPath, new MemModuleWriterOptions(module, leaveOpen: true));
+                    // dnlib 4.x: MemModuleWriterOptions was removed; the
+                    // ModuleWriterOptions overload already uses the MEM writer.
+                    module.Write(outputPath, new ModuleWriterOptions(module) { Logger = dummyLogger });
                 }
                 catch (Exception ex2)
                 {
                     Console.WriteLine($"MEM writer failed ({ex2.Message}); falling back to metadata-only writer...");
                     using var fs = File.Create(outputPath);
-                    module.Write(fs, new WriterOptions(MetadataOptions.CreateDefault()));
+                    // dnlib 4.x: WriterOptions(MetadataOptions) was removed.
+                    module.Write(fs, new ModuleWriterOptions(module) { Logger = dummyLogger });
                 }
             }
         }
 
         private static readonly ILogger dummyLogger = new DummyLogger();
 
+        // dnlib 4.x ILogger surface.
         private sealed class DummyLogger : ILogger
         {
-            public void Log(MessageLevel l, Resource res, string value) { }
-            public void Log(MessageLevel l, string value) { }
-            public bool LogFile => false;
-            public IEnumerable<MessageType> MessageTypes => Array.Empty<MessageType>();
+            public void Log(object sender, LoggerEvent loggerEvent, string format, params object[] args) { }
+            public bool IgnoresEvent(LoggerEvent loggerEvent) => false;
         }
 
         private bool PatchUserModel(ModuleDef module)
